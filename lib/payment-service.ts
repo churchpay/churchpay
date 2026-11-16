@@ -148,6 +148,91 @@ export class PaymentService {
     });
   }
 
+  async recheckReview(reference: PaymentReference, paymentId: string) {
+    return this.deps.store.withLock(reference, async (session) => {
+      const payment = await session.get();
+      if (!payment || payment.id !== paymentId || payment.status !== "review")
+        throw new Error("This payment is no longer awaiting review");
+      // Passive provider read: a manual recheck must never request a capture.
+      return this.refresh(payment, session, { recheck: true });
+    });
+  }
+
+  async releaseReview(
+    reference: PaymentReference,
+    paymentId: string,
+    reason: string,
+  ) {
+    if (reason.trim().length < 3 || reason.length > 500)
+      throw new Error("A release reason of 3 to 500 characters is required");
+    return this.deps.store.withLock(reference, async (session) => {
+      const payment = await session.get();
+      if (
+        !payment ||
+        payment.id !== paymentId ||
+        !["review", "refunded", "reversed"].includes(payment.status)
+      )
+        throw new Error("This payment cannot be released");
+      const order = payment.orderId
+        ? await this.deps.paypal.read(payment.orderId)
+        : null;
+      if (!order) {
+        if (!this.neverCaptured(payment))
+          throw new Error(
+            "Cannot release an unknown capture result; verify the payment with PayPal first",
+          );
+      } else {
+        this.verifyOrder(payment, order);
+        const captures = order.purchaseUnits[0].payments?.captures ?? [];
+        if (captures.length) {
+          if (
+            captures.length !== 1 ||
+            (payment.captureId && payment.captureId !== captures[0].id)
+          )
+            throw new Error("Unexpected capture; release refused");
+          const capture = await this.deps.paypal.readCapture(captures[0].id);
+          this.verifyCapture(payment, capture, captures[0].id);
+          if (
+            !["REFUNDED", "REVERSED", "DECLINED", "FAILED"].includes(
+              capture.status,
+            )
+          )
+            throw new Error(
+              "Payment is completed, pending, partially refunded or unclear; release refused",
+            );
+          if (["REFUNDED", "REVERSED"].includes(capture.status))
+            await this.deps.setPaid(payment, payment.paidFieldId, false);
+        } else if (
+          !this.neverCaptured(payment) &&
+          (order.status !== "VOIDED" ||
+            payment.captureId ||
+            payment.paidAt !== null)
+        ) {
+          throw new Error(
+            "A capture was requested and its result is not final; release refused",
+          );
+        } else if (
+          ![
+            "CREATED",
+            "APPROVED",
+            "VOIDED",
+            "SAVED",
+            "PAYER_ACTION_REQUIRED",
+          ].includes(order.status)
+        ) {
+          throw new Error("Unexpected order state; release refused");
+        }
+      }
+      if ((await this.deps.quote(payment)).paid)
+        throw new Error(
+          "ChurchTools still marks this registration paid; release refused",
+        );
+      await session.archive(payment, `operator_release: ${reason.trim()}`);
+      this.deps.log?.("payment_review_released", payment.id);
+      return { released: true, paymentId: payment.id };
+    });
+  }
+
   // Called only after PayPal has verified the webhook signature. A reversal
   // notification can arrive before the capture-details API reflects it.
   async recordReversal(reference: PaymentReference, captureId: string) {
@@ -214,10 +299,12 @@ export class PaymentService {
       requestCapture?: boolean;
       quote?: Quote;
       cancel?: boolean;
+      recheck?: boolean;
     } = {},
   ): Promise<PaymentResult | null> {
     if (
       payment.status === "review" &&
+      !options.recheck &&
       (!this.neverCaptured(payment) || payment.reviewReason)
     )
       return this.result(payment);

@@ -393,6 +393,132 @@ test("an observed capture is never discarded even if captureRequested was false"
   assert.equal(f.state.creates, 1);
 });
 
+test("operator rechecks are passive and can recover a previously unclear settlement", async () => {
+  const f = fixture();
+  await f.service.create(reference);
+  f.state.captureReturnsNothing = true;
+  await f.service.capture(reference, "ORDER1");
+  f.state.now += 7 * 60 * 60 * 1000;
+  await f.service.reconcile(reference);
+  const id = f.payment()!.id;
+  assert.equal(
+    (await f.service.recheckReview(reference, id))!.status,
+    "review",
+  );
+  assert.equal(f.state.captures, 1);
+  f.state.order!.status = "COMPLETED";
+  f.state.order!.purchaseUnits[0].payments = { captures: [{ id: "CAPTURE1" }] };
+  f.state.capture = {
+    id: "CAPTURE1",
+    status: "COMPLETED",
+    amount: { currencyCode: "EUR", value: "69.00" },
+    finalCapture: true,
+  };
+  assert.equal(
+    (await f.service.recheckReview(reference, id))!.status,
+    "completed",
+  );
+  assert.deepEqual(f.state.syncs, [true]);
+  assert.equal(f.state.captures, 1);
+});
+
+test("release refuses an unknown requested capture and stale operator UUIDs", async () => {
+  const f = fixture();
+  await f.service.create(reference);
+  f.state.captureReturnsNothing = true;
+  await f.service.capture(reference, "ORDER1");
+  f.state.order = null;
+  await f.service.reconcile(reference);
+  const id = f.payment()!.id;
+  await assert.rejects(
+    f.service.releaseReview(reference, id, "Checked by accounting"),
+    /unknown capture/,
+  );
+  assert.equal(f.history.length, 0);
+  await assert.rejects(
+    f.service.releaseReview(reference, "another-uuid", "Checked by accounting"),
+  );
+  await assert.rejects(f.service.releaseReview(reference, id, ""));
+});
+
+test("operator release permits a missing uncharged order or a definitively voided capture attempt", async () => {
+  for (const requested of [false, true]) {
+    const f = fixture();
+    await f.service.create(reference);
+    const payment = {
+      ...f.payment()!,
+      status: "review" as const,
+      captureRequested: requested,
+      reviewReason: "manual_check",
+    };
+    f.seed(payment);
+    if (requested) f.state.order!.status = "VOIDED";
+    else f.state.order = null;
+    assert.deepEqual(
+      await f.service.releaseReview(
+        reference,
+        payment.id,
+        "Verified no settlement",
+      ),
+      {
+        released: true,
+        paymentId: payment.id,
+      },
+    );
+    assert.equal(f.payment(), null);
+    assert.equal(f.history.length, 1);
+    assert.equal(f.state.captures, 0);
+  }
+});
+
+for (const status of ["PENDING", "COMPLETED", "PARTIALLY_REFUNDED"]) {
+  test(`operator release cannot reset a ${status} capture`, async () => {
+    const f = fixture();
+    await f.service.create(reference);
+    await f.service.capture(reference, "ORDER1");
+    f.state.capture!.status = "PARTIALLY_REFUNDED";
+    await f.service.reconcile(reference);
+    f.state.capture!.status = status;
+    await assert.rejects(
+      f.service.releaseReview(
+        reference,
+        f.payment()!.id,
+        "Checked by accounting",
+      ),
+      /release refused/,
+    );
+    assert.equal(f.history.length, 0);
+    assert.equal(f.state.creates, 1);
+  });
+}
+
+test("operator release archives fully refunded reviews with a reason and permits a new attempt", async () => {
+  const f = fixture();
+  await f.service.create(reference);
+  await f.service.capture(reference, "ORDER1");
+  f.state.capture!.status = "PARTIALLY_REFUNDED";
+  await f.service.reconcile(reference);
+  const oldId = f.payment()!.id;
+  f.state.capture!.status = "REFUNDED";
+  assert.deepEqual(
+    await f.service.releaseReview(
+      reference,
+      oldId,
+      "Remaining balance refunded",
+    ),
+    { released: true, paymentId: oldId },
+  );
+  assert.equal(
+    f.history[0].reason,
+    "operator_release: Remaining balance refunded",
+  );
+  assert.equal(f.history[0].payment.captureId, "CAPTURE1");
+  assert.equal(f.payment(), null);
+  assert.deepEqual(f.state.syncs, [true, false]);
+  assert.equal((await f.service.create(reference)).type, "order");
+  await assert.rejects(f.service.capture(reference, "ORDER1"));
+});
+
 test("a cancelled event cannot archive a pending capture", async () => {
   const f = fixture();
   f.state.captureStatus = "PENDING";

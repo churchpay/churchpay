@@ -17,6 +17,7 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "db:migrate": "tsx scripts/migrate.ts",
     "reconcile": "tsx scripts/reconcile.ts",
+    "review": "tsx scripts/review.ts",
     "format:check": "prettier --check .",
     "format:write": "prettier --write .",
     "test-churchtools-client": "tsx testChurchToolsClient.ts",

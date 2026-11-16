@@ -72,13 +72,30 @@ For a different hosting platform, run the CLI **every 15 minutes**, including wh
 npm run reconcile
 ```
 
-The CLI and HTTP endpoint process up to 100 records per run. HTTP returns `503`, and the CLI exits nonzero, for synchronization failures or payments newly placed into review during that run. Existing `review` records are excluded from the scheduled queue: they do not poll PayPal every 15 minutes or keep the endpoint at `503` indefinitely. Other unsettled records are eligible every 15 minutes. Synchronized `completed`, `refunded` and `reversed` records are eligible every six hours **only until 30 × 24 hours after capture**; then background provider checks stop. The capture timestamp is stored once and is not extended by retries or refunds. Migration `002_payment_time.sql` conservatively uses order creation for old captured records without a provider timestamp. Unsynchronized settled payments remain eligible so failed ChurchTools writes can still be repaired. Verified webhooks can update older records regardless of the background cutoff.
+The CLI and HTTP endpoint process up to 100 records per run. HTTP returns `503`, and the CLI exits nonzero, for synchronization failures or payments newly placed into review during that run. Existing `review` records are excluded from the scheduled queue: they do not poll PayPal every 15 minutes or keep the endpoint at `503` indefinitely. Use the review CLI below to inspect and recheck them. Other unsettled records are eligible every 15 minutes. Synchronized `completed`, `refunded` and `reversed` records are eligible every six hours **only until 30 × 24 hours after capture**; then background provider checks stop. The capture timestamp is stored once and is not extended by retries or refunds. Migration `002_payment_time.sql` conservatively uses order creation for old captured records without a provider timestamp. Unsynchronized settled payments remain eligible so failed ChurchTools writes can still be repaired. Verified webhooks can update older records regardless of the background cutoff.
 
 If the queue exceeds the 100-record batch or a run approaches its 120-second function budget, monitor the backlog and increase processing capacity; changing the Hobby schedule to every minute is not supported. A persistent CLI worker is suitable for larger installations.
 
 Monitor the job result and structured events `payment_requires_review`, `churchtools_sync_failed` and `payment_reconcile_failed`. Logs contain internal payment UUIDs and event names, not credentials or full provider error bodies. Restrict operational access to the database: tenant, group/person IDs and payment references are personal data. Establish an appropriate backup and retention policy.
 
 Full refunds and reversals clear the ChurchTools checkbox. Partial refunds and unexpected capture states require manual review and do not guess a replacement checkbox state. Refunded, reversed and review records do not automatically start another payment.
+
+### Operator review CLI
+
+Run these commands from a trusted checkout with production tenant settings and the direct `DATABASE_URL` supplied through the environment or `.env`:
+
+```sh
+npm run review -- list
+npm run review -- list example-1
+npm run review -- recheck <payment-uuid>
+npm run review -- release <payment-uuid> --reason "Remaining balance fully refunded; checked in PayPal"
+```
+
+`list` prints JSON with each review's UUID, tenant, registration IDs, provider references, capture flags, timestamps and `reviewReason`. It does not contact PayPal or change records. `recheck` reads the authoritative order and capture state without requesting a capture. A confirmed payment is synchronized to ChurchTools; an unresolved case remains in review. Ordinary checkout and scheduled reconciliation do not repeatedly read frozen review cases.
+
+Before `release`, inspect the transaction in PayPal and confirm the intended ChurchTools membership. The command performs a fresh provider verification under the registration lock. It permits release only when no capture was requested or observed, the order is definitively voided without a capture, or its verified full capture is terminally `REFUNDED`, `REVERSED`, `DECLINED` or `FAILED`. Full refunds and reversals clear the ChurchTools checkbox before release. ChurchTools must report the registration unpaid. Completed, pending, partially refunded, mismatched or unknown capture results are refused; resolve those with PayPal first, then recheck or retry release. There is no force option.
+
+Release archives the original snapshot with the mandatory operator reason and permits a fresh checkout; it does not charge or refund money. It targets the exact active payment UUID, so a stale command cannot release a replacement attempt. Errors exit nonzero without printing provider request bodies or credentials. Keep archive records under the same backup, access and retention policy as the active ledger.
 
 Rate limits are persisted in PostgreSQL and shared across app instances. Apply ingress request limits at the hosting platform as well. Do not log full payment URLs or query strings: they identify a registration. The application sends a restrictive referrer policy and excludes payment pages from indexing.
 
@@ -101,7 +118,7 @@ npm run typecheck
 npm audit --omit=dev
 ```
 
-Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to run the persistence, concurrent-worker, archive rollback and migration integration tests; otherwise those tests are skipped. CI starts a PostgreSQL service and runs them automatically. Unit tests cover unsigned template links, tenant validation, malformed amounts, choice resolution, order binding, duplicate capture, abandoned checkouts, price changes, stale browser callbacks, pending payments, lost responses, synchronization retries, refunds and reversals. The connection smoke scripts are read-only, honor the configured PayPal environment, and return nonzero on failure:
+Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to run the persistence, concurrent-worker, archive rollback and migration integration tests; otherwise those tests are skipped. CI starts a PostgreSQL service and runs them automatically. Unit tests cover unsigned template links, tenant validation, malformed amounts, choice resolution, order binding, duplicate capture, abandoned checkouts, price changes, stale browser callbacks, pending payments, lost responses, synchronization retries, refunds, reversals and guarded operator releases. The connection smoke scripts are read-only, honor the configured PayPal environment, and return nonzero on failure:
 
 ```sh
 npm run test-churchtools-client -- example-1

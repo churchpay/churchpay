@@ -30,20 +30,35 @@ export class PaymentService {
     return { type: "status", status: payment.status, synced: payment.synced };
   }
 
+  private neverCaptured(payment: Payment) {
+    return (
+      !payment.captureRequested && !payment.captureId && payment.paidAt === null
+    );
+  }
+
+  private async review(
+    payment: Payment,
+    session: PaymentSession,
+    reason: string,
+  ) {
+    payment.status = "review";
+    payment.reviewReason = reason;
+    payment.checkedAt = this.now();
+    await session.save(payment);
+    this.deps.log?.("payment_requires_review", payment.id);
+    return this.result(payment);
+  }
+
   async info(reference: PaymentReference): Promise<PaymentInfo> {
     return this.deps.store.withLock(reference, async (session) => {
       const payment = await session.get();
-      if (payment && !["creating", "created"].includes(payment.status))
-        return this.refresh(payment, session);
+      if (payment && !this.neverCaptured(payment))
+        return (await this.refresh(payment, session))!;
       const quote = await this.deps.quote(reference);
-      if (
-        payment &&
-        (payment.amountCents !== quote.amountCents ||
-          payment.paidFieldId !== quote.paidFieldId)
-      ) {
-        payment.status = "review";
-        await session.save(payment);
-        return this.result(payment);
+      if (payment) {
+        const result = await this.refresh(payment, session, { quote });
+        if (result && !["creating", "created"].includes(result.status))
+          return result;
       }
       if (quote.paid)
         return { type: "status", status: "completed", synced: true };
@@ -61,9 +76,15 @@ export class PaymentService {
   ): Promise<{ type: "order"; orderId: string } | PaymentResult> {
     return this.deps.store.withLock(reference, async (session) => {
       let payment = await session.get();
-      if (payment && !["creating", "created"].includes(payment.status))
-        return this.refresh(payment, session);
+      if (payment && !this.neverCaptured(payment))
+        return (await this.refresh(payment, session))!;
       const quote = await this.deps.quote(reference);
+      if (payment) {
+        const result = await this.refresh(payment, session, { quote });
+        if (!result) payment = null;
+        else if (!["creating", "created"].includes(result.status))
+          return result;
+      }
       if (quote.paid)
         return { type: "status", status: "completed", synced: true };
       if (!payment) {
@@ -80,27 +101,11 @@ export class PaymentService {
           createdAt: this.now(),
           paidAt: null,
           checkedAt: null,
+          reviewReason: null,
         };
         await session.save(payment);
       }
-      // PayPal retains create idempotency keys for at least six hours. Once a
-      // response is ambiguous beyond that window, require operator review.
-      if (
-        (!payment.orderId &&
-          this.now() - payment.createdAt > 5 * 60 * 60 * 1000) ||
-        payment.amountCents !== quote.amountCents ||
-        payment.paidFieldId !== quote.paidFieldId
-      ) {
-        payment.status = "review";
-        await session.save(payment);
-        return this.result(payment);
-      }
-      if (payment.orderId) {
-        const result = await this.refresh(payment, session);
-        return result.status === "created"
-          ? { type: "order", orderId: payment.orderId }
-          : result;
-      }
+      if (payment.orderId) return { type: "order", orderId: payment.orderId };
       payment.orderId = await this.deps.paypal.create(payment, quote);
       payment.status = "created";
       await session.save(payment);
@@ -117,7 +122,12 @@ export class PaymentService {
       if (!payment || payment.orderId !== orderId)
         throw new Error("Order does not belong to this registration");
       if (payment.status === "review") return this.result(payment);
-      return this.refresh(payment, session, true);
+      const result = await this.refresh(payment, session, {
+        requestCapture: true,
+      });
+      if (!result)
+        throw new Error("Checkout expired or changed; start a new attempt");
+      return result;
     });
   }
 
@@ -125,14 +135,16 @@ export class PaymentService {
     return this.deps.store.withLock(reference, async (session) => {
       const payment = await session.get();
       if (!payment) return null;
-      if (payment.orderId) return this.refresh(payment, session);
-      if (this.now() - payment.createdAt > 5 * 60 * 60 * 1000)
-        payment.status = "review";
-      payment.checkedAt = this.now();
-      await session.save(payment);
-      if (payment.status === "review")
-        this.deps.log?.("payment_requires_review", payment.id);
-      return this.result(payment);
+      return this.refresh(payment, session);
+    });
+  }
+
+  async cancel(reference: PaymentReference, orderId: string) {
+    return this.deps.store.withLock(reference, async (session) => {
+      const payment = await session.get();
+      if (!payment || payment.orderId !== orderId) return null;
+      if (!this.neverCaptured(payment)) return this.result(payment);
+      return this.refresh(payment, session, { cancel: true });
     });
   }
 
@@ -143,6 +155,7 @@ export class PaymentService {
       const payment = await session.get();
       if (!payment?.orderId) throw new Error("Unknown reversal");
       const order = await this.deps.paypal.read(payment.orderId);
+      if (!order) throw new Error("Unknown reversal order");
       this.verifyOrder(payment, order);
       const captures = order.purchaseUnits[0].payments?.captures ?? [];
       if (
@@ -197,16 +210,92 @@ export class PaymentService {
   private async refresh(
     payment: Payment,
     session: PaymentSession,
-    requestCapture = false,
-  ): Promise<PaymentResult> {
-    if (!payment.orderId) return this.result(payment);
+    options: {
+      requestCapture?: boolean;
+      quote?: Quote;
+      cancel?: boolean;
+    } = {},
+  ): Promise<PaymentResult | null> {
+    if (
+      payment.status === "review" &&
+      (!this.neverCaptured(payment) || payment.reviewReason)
+    )
+      return this.result(payment);
+    if (!payment.orderId) {
+      if (
+        this.neverCaptured(payment) &&
+        (this.now() - payment.createdAt > 5 * 60 * 60 * 1000 ||
+          (options.quote &&
+            (payment.amountCents !== options.quote.amountCents ||
+              payment.paidFieldId !== options.quote.paidFieldId ||
+              options.quote.paid)))
+      ) {
+        await session.archive(payment, "uncaptured_create_expired_or_changed");
+        return null;
+      }
+      if (!this.neverCaptured(payment))
+        return this.review(payment, session, "capture_order_unknown");
+      payment.checkedAt = this.now();
+      await session.save(payment);
+      return this.result(payment);
+    }
     let order = await this.deps.paypal.read(payment.orderId);
-    this.verifyOrder(payment, order);
+    if (!order) {
+      if (!this.neverCaptured(payment))
+        return this.review(payment, session, "capture_order_not_found");
+      await session.archive(payment, "uncaptured_order_not_found");
+      return null;
+    }
+    try {
+      this.verifyOrder(payment, order);
+    } catch {
+      return this.review(payment, session, "order_verification_failed");
+    }
     let captures = order.purchaseUnits[0].payments?.captures ?? [];
+    if (!captures.length && this.neverCaptured(payment)) {
+      if (
+        ![
+          "CREATED",
+          "APPROVED",
+          "VOIDED",
+          "SAVED",
+          "PAYER_ACTION_REQUIRED",
+        ].includes(order.status)
+      )
+        return this.review(
+          payment,
+          session,
+          "unexpected_uncaptured_order_state",
+        );
+      if (
+        options.cancel ||
+        order.status === "VOIDED" ||
+        this.now() - payment.createdAt > 6 * 60 * 60 * 1000
+      ) {
+        await session.archive(
+          payment,
+          options.cancel
+            ? "checkout_cancelled"
+            : "uncaptured_order_expired_or_changed",
+        );
+        return null;
+      }
+      const quote = options.quote ?? (await this.deps.quote(payment));
+      if (
+        quote.amountCents !== payment.amountCents ||
+        quote.paidFieldId !== payment.paidFieldId ||
+        quote.paid
+      ) {
+        await session.archive(payment, "uncaptured_order_expired_or_changed");
+        return null;
+      }
+      payment.status = "created";
+      payment.reviewReason = null;
+    }
     if (
       !captures.length &&
       order.status === "APPROVED" &&
-      (requestCapture || payment.captureRequested) &&
+      (options.requestCapture || payment.captureRequested) &&
       payment.status !== "review"
     ) {
       const quote = await this.deps.quote(payment);
@@ -215,25 +304,45 @@ export class PaymentService {
         quote.amountCents !== payment.amountCents ||
         quote.paidFieldId !== payment.paidFieldId
       ) {
-        payment.status = "review";
-        await session.save(payment);
-        return this.result(payment);
+        if (this.neverCaptured(payment)) {
+          await session.archive(
+            payment,
+            "uncaptured_quote_changed_before_capture",
+          );
+          return null;
+        }
+        return this.review(
+          payment,
+          session,
+          "quote_changed_after_capture_request",
+        );
       }
+      if (
+        payment.captureRequested &&
+        this.now() - payment.createdAt > 6 * 60 * 60 * 1000
+      )
+        return this.review(payment, session, "capture_result_unknown");
       payment.captureRequested = true;
       payment.status = "capturing";
       await session.save(payment);
       await this.deps.paypal.capture(payment.orderId, `${payment.id}-capture`);
       order = await this.deps.paypal.read(payment.orderId);
-      this.verifyOrder(payment, order);
+      if (!order)
+        return this.review(payment, session, "capture_order_not_found");
+      try {
+        this.verifyOrder(payment, order);
+      } catch {
+        return this.review(payment, session, "order_verification_failed");
+      }
       captures = order.purchaseUnits[0].payments?.captures ?? [];
     }
     if (!captures.length) {
       if (
         order.status === "VOIDED" ||
-        (order.status === "CREATED" &&
+        (!this.neverCaptured(payment) &&
           this.now() - payment.createdAt > 6 * 60 * 60 * 1000)
       )
-        payment.status = "review";
+        return this.review(payment, session, "capture_result_unknown");
       payment.checkedAt = this.now();
       await session.save(payment);
       return this.result(payment);
@@ -242,9 +351,13 @@ export class PaymentService {
       captures.length !== 1 ||
       (payment.captureId && payment.captureId !== captures[0].id)
     )
-      throw new Error("Unexpected PayPal capture");
+      return this.review(payment, session, "unexpected_capture_count_or_id");
     const capture = await this.deps.paypal.readCapture(captures[0].id);
-    this.verifyCapture(payment, capture, captures[0].id);
+    try {
+      this.verifyCapture(payment, capture, captures[0].id);
+    } catch {
+      return this.review(payment, session, "capture_verification_failed");
+    }
     const statuses: Record<string, PaymentStatus> = {
       COMPLETED: "completed",
       PENDING: "pending",
@@ -261,6 +374,8 @@ export class PaymentService {
       ? Date.parse(capture.createTime)
       : this.now();
     payment.checkedAt = this.now();
+    payment.reviewReason =
+      status === "review" ? `capture_status_${capture.status}` : null;
     await session.save(payment);
     return this.synchronize(payment, session);
   }

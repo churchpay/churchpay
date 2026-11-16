@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PaymentService } from "../lib/payment-service";
+import { formatPayPalAmount } from "../lib/money";
 import type { Payment, PaymentStore } from "../lib/payment-store";
 import type { PayPalCapture, PayPalGateway, PayPalOrder } from "../lib/paypal";
 
@@ -9,6 +10,7 @@ function fixture() {
   let payment: Payment | null = null;
   let locked = false;
   const saved: Payment[] = [];
+  const history: { payment: Payment; reason: string }[] = [];
   const store: PaymentStore = {
     async withLock(_reference, work) {
       if (locked) throw new Error("locked");
@@ -19,6 +21,11 @@ function fixture() {
           save: async (value) => {
             payment = structuredClone(value);
             saved.push(structuredClone(value));
+          },
+          archive: async (value, reason) => {
+            assert.equal(value.id, payment?.id);
+            history.push({ payment: structuredClone(value), reason });
+            payment = null;
           },
         });
       } finally {
@@ -32,6 +39,9 @@ function fixture() {
     syncFails: false,
     timeoutAfterCapture: false,
     createThrows: false,
+    readError: null as Error | null,
+    captureReturnsNothing: false,
+    beforeQuote: null as (() => void) | null,
     captureStatus: "COMPLETED",
     creates: 0,
     captures: 0,
@@ -46,28 +56,33 @@ function fixture() {
       assert.equal(quote.personName, "Test Participant");
       state.creates++;
       state.order = {
-        id: "ORDER1",
+        id: `ORDER${state.creates}`,
         status: "APPROVED",
         intent: "CAPTURE",
         purchaseUnits: [
           {
             customId: value.id,
             invoiceId: `churchpay-${value.id}`,
-            amount: { currencyCode: "EUR", value: "69.00" },
+            amount: {
+              currencyCode: "EUR",
+              value: formatPayPalAmount(value.amountCents),
+            },
             payee: { merchantId: "MERCHANT" },
           },
         ],
       };
       if (state.createThrows) throw new Error("lost create response");
-      return "ORDER1";
+      return state.order.id;
     },
     async read() {
-      return structuredClone(state.order!);
+      if (state.readError) throw state.readError;
+      return structuredClone(state.order);
     },
     async capture(_orderId, requestId) {
       assert.equal(saved.at(-1)?.captureRequested, true);
       assert(requestId.endsWith("-capture"));
       state.captures++;
+      if (state.captureReturnsNothing) return;
       state.order!.status = "COMPLETED";
       state.order!.purchaseUnits[0].payments = {
         captures: [{ id: "CAPTURE1" }],
@@ -75,7 +90,7 @@ function fixture() {
       state.capture = {
         id: "CAPTURE1",
         status: state.captureStatus,
-        amount: { currencyCode: "EUR", value: "69.00" },
+        amount: structuredClone(state.order!.purchaseUnits[0].amount),
         finalCapture: true,
       };
       if (state.timeoutAfterCapture)
@@ -88,17 +103,22 @@ function fixture() {
   const service = new PaymentService({
     store,
     paypal,
-    quote: async () => ({
-      groupName: "Real group",
-      personName: "Test Participant",
-      amountCents: state.amountCents,
-      paidFieldId: 5,
-      paid: state.paid,
-    }),
+    quote: async () => {
+      state.beforeQuote?.();
+      return {
+        groupName: "Real group",
+        personName: "Test Participant",
+        amountCents: state.amountCents,
+        paidFieldId: 5,
+        paid: state.paid,
+      };
+    },
     setPaid: async (_ref, id, paid) => {
       assert.equal(id, 5);
       assert(
-        ["completed", "refunded", "reversed"].includes(saved.at(-1)!.status),
+        ["completed", "refunded", "reversed", "review"].includes(
+          saved.at(-1)!.status,
+        ),
       );
       if (state.syncFails) throw new Error("ChurchTools unavailable");
       state.syncs.push(paid);
@@ -108,7 +128,16 @@ function fixture() {
     clientId: "PUBLIC_CLIENT",
     now: () => state.now,
   });
-  return { service, state, saved, payment: () => payment };
+  return {
+    service,
+    state,
+    saved,
+    history,
+    payment: () => payment,
+    seed: (value: Payment) => {
+      payment = structuredClone(value);
+    },
+  };
 }
 
 test("one registration reuses its order and repeated captures do not charge twice", async () => {
@@ -162,7 +191,10 @@ for (const mutation of [
     if (mutation === "intent")
       (order as { intent: string }).intent = "AUTHORIZE";
     if (mutation === "units") order.purchaseUnits.push(structuredClone(unit));
-    await assert.rejects(f.service.capture(reference, "ORDER1"));
+    assert.equal(
+      (await f.service.capture(reference, "ORDER1")).status,
+      "review",
+    );
     assert.equal(f.state.captures, 0);
     assert.deepEqual(f.state.syncs, []);
   });
@@ -240,16 +272,148 @@ test("approval alone does not authorize a background capture", async () => {
   assert.equal(f.state.captures, 0);
 });
 
-test("changed prices and already paid registrations are not charged", async () => {
+for (const status of ["CREATED", "APPROVED", "VOIDED", "MISSING"]) {
+  test(`an expired uncaptured ${status} checkout is archived and can be paid again`, async () => {
+    const f = fixture();
+    await f.service.create(reference);
+    const oldId = f.payment()!.id;
+    f.state.now += 7 * 60 * 60 * 1000;
+    if (status === "MISSING") f.state.order = null;
+    else f.state.order!.status = status;
+    assert.equal(await f.service.reconcile(reference), null);
+    assert.equal(f.payment(), null);
+    assert.equal(f.history[0].payment.id, oldId);
+    assert.equal(f.history[0].payment.captureRequested, false);
+    assert.deepEqual(await f.service.create(reference), {
+      type: "order",
+      orderId: "ORDER2",
+    });
+    assert.notEqual(f.payment()!.id, oldId);
+    await assert.rejects(f.service.capture(reference, "ORDER1"));
+    assert.equal(f.state.captures, 0);
+    assert.equal(
+      (await f.service.capture(reference, "ORDER2")).status,
+      "completed",
+    );
+    assert.equal(f.state.captures, 1);
+  });
+}
+
+test("cancelling a checkout retires only its own uncharged order", async () => {
+  const f = fixture();
+  await f.service.create(reference);
+  assert.equal(await f.service.cancel(reference, "ORDER1"), null);
+  assert.equal(f.history[0].reason, "checkout_cancelled");
+  await f.service.create(reference);
+  assert.equal(await f.service.cancel(reference, "ORDER1"), null);
+  assert.equal(f.payment()!.orderId, "ORDER2");
+  await f.service.capture(reference, "ORDER2");
+  assert.equal(
+    (await f.service.cancel(reference, "ORDER2"))!.status,
+    "completed",
+  );
+  assert.equal(f.history.length, 1);
+});
+
+test("price changes replace a never-captured order directly on the next create request", async () => {
+  const f = fixture();
+  await f.service.create(reference);
+  f.state.amountCents = 9000;
+  assert.deepEqual(await f.service.create(reference), {
+    type: "order",
+    orderId: "ORDER2",
+  });
+  assert.equal(f.history[0].payment.amountCents, 6900);
+  assert.equal(f.payment()!.amountCents, 9000);
+  assert.equal(
+    (await f.service.capture(reference, "ORDER2")).status,
+    "completed",
+  );
+});
+
+test("provider timeouts and authentication failures never look like missing orders", async () => {
+  for (const message of ["timeout", "401", "403", "500"]) {
+    const f = fixture();
+    await f.service.create(reference);
+    f.state.readError = new Error(message);
+    await assert.rejects(f.service.create(reference));
+    assert.equal(f.history.length, 0);
+    assert.equal(f.state.creates, 1);
+  }
+});
+
+test("a capture-requested missing or expired order stays blocked for real review", async () => {
+  for (const status of ["MISSING", "CREATED", "APPROVED", "VOIDED", "SAVED"]) {
+    const f = fixture();
+    await f.service.create(reference);
+    f.state.captureReturnsNothing = true;
+    await f.service.capture(reference, "ORDER1");
+    f.state.now += 7 * 60 * 60 * 1000;
+    if (status === "MISSING") f.state.order = null;
+    else f.state.order!.status = status;
+    assert.equal((await f.service.reconcile(reference))!.status, "review");
+    assert.equal((await f.service.create(reference)).type, "status");
+    assert.equal(f.history.length, 0);
+    assert.equal(f.state.creates, 1);
+    assert.equal(f.state.captures, 1);
+  }
+});
+
+test("a price change during the final capture check retires an uncharged order", async () => {
+  const f = fixture();
+  await f.service.create(reference);
+  let checks = 0;
+  f.state.beforeQuote = () => {
+    if (++checks === 2) f.state.amountCents = 9000;
+  };
+  await assert.rejects(
+    f.service.capture(reference, "ORDER1"),
+    /expired or changed/,
+  );
+  assert.equal(f.state.captures, 0);
+  assert.equal(f.payment(), null);
+  assert.equal((await f.service.create(reference)).type, "order");
+  assert.equal(f.payment()!.amountCents, 9000);
+});
+
+test("an observed capture is never discarded even if captureRequested was false", async () => {
+  const f = fixture();
+  await f.service.create(reference);
+  f.state.order!.status = "COMPLETED";
+  f.state.order!.purchaseUnits[0].payments = { captures: [{ id: "CAPTURE1" }] };
+  f.state.capture = {
+    id: "CAPTURE1",
+    status: "COMPLETED",
+    amount: { currencyCode: "EUR", value: "69.00" },
+    finalCapture: true,
+  };
+  f.state.amountCents = 9000;
+  assert.equal((await f.service.create(reference)).type, "status");
+  assert.equal(f.history.length, 0);
+  assert.equal(f.state.creates, 1);
+});
+
+test("a cancelled event cannot archive a pending capture", async () => {
+  const f = fixture();
+  f.state.captureStatus = "PENDING";
+  await f.service.create(reference);
+  await f.service.capture(reference, "ORDER1");
+  assert.equal(
+    (await f.service.cancel(reference, "ORDER1"))!.status,
+    "pending",
+  );
+  assert.equal(f.history.length, 0);
+});
+
+test("changed prices and already paid registrations retire an uncaptured order without charging", async () => {
   for (const change of ["amount", "paid"]) {
     const f = fixture();
     await f.service.create(reference);
     if (change === "amount") f.state.amountCents = 7000;
     else f.state.paid = true;
-    assert.equal(
-      (await f.service.capture(reference, "ORDER1")).status,
-      "review",
-    );
+    await assert.rejects(f.service.capture(reference, "ORDER1"));
+    assert.equal(f.payment(), null);
+    assert.equal(f.history.length, 1);
     assert.equal(f.state.captures, 0);
   }
 });
@@ -289,25 +453,28 @@ test("a verified reversal stays reversed when the capture-details API is stale",
   assert.deepEqual(f.state.syncs, [true, false]);
 });
 
-test("ambiguous create requests are not retried beyond PayPal's idempotency window", async () => {
+test("expired ambiguous create requests are archived without reusing an old idempotency key", async () => {
   const f = fixture();
   f.state.createThrows = true;
   await assert.rejects(f.service.create(reference));
   assert.equal(f.payment()!.orderId, null);
   f.state.now += 6 * 60 * 60 * 1000;
-  assert.equal((await f.service.reconcile(reference))!.status, "review");
-  assert.equal((await f.service.create(reference)).type, "status");
-  assert.equal(f.state.creates, 1);
+  const oldId = f.payment()!.id;
+  assert.equal(await f.service.reconcile(reference), null);
+  f.state.createThrows = false;
+  assert.equal((await f.service.create(reference)).type, "order");
+  assert.notEqual(f.payment()!.id, oldId);
+  assert.equal(f.state.creates, 2);
 });
 
-test("existing orders are held for review when their quoted amount changes", async () => {
+test("existing uncaptured orders are replaced when their quoted amount changes", async () => {
   const f = fixture();
   await f.service.create(reference);
   f.state.amountCents = 7000;
   const info = await f.service.info(reference);
-  assert.equal(info.type, "status");
-  assert.equal((await f.service.create(reference)).type, "status");
-  assert.equal(f.state.creates, 1);
+  assert.equal(info.type, "data");
+  assert.equal((await f.service.create(reference)).type, "order");
+  assert.equal(f.state.creates, 2);
 });
 
 for (const mutation of ["amount", "currency", "partial", "id"] as const) {
@@ -328,7 +495,10 @@ for (const mutation of ["amount", "currency", "partial", "id"] as const) {
     if (mutation === "currency") f.state.capture.amount.currencyCode = "USD";
     if (mutation === "partial") f.state.capture.finalCapture = false;
     if (mutation === "id") f.state.capture.id = "OTHER_CAPTURE";
-    await assert.rejects(f.service.capture(reference, "ORDER1"));
+    assert.equal(
+      (await f.service.capture(reference, "ORDER1")).status,
+      "review",
+    );
     assert.deepEqual(f.state.syncs, []);
   });
 }

@@ -1,4 +1,5 @@
 import {
+  ApiError,
   CheckoutPaymentIntent,
   Client,
   Environment,
@@ -62,7 +63,7 @@ export type PayPalOrder = z.infer<typeof orderSchema>;
 export type PayPalCapture = z.infer<typeof captureSchema>;
 export interface PayPalGateway {
   create(payment: Payment, quote: Quote): Promise<string>;
-  read(orderId: string): Promise<PayPalOrder>;
+  read(orderId: string): Promise<PayPalOrder | null>;
   capture(orderId: string, requestId: string): Promise<void>;
   readCapture(captureId: string): Promise<PayPalCapture>;
 }
@@ -112,7 +113,16 @@ export function paypalGateway(tenant: Tenant): PayPalGateway {
         .parse(response.result.id);
     },
     async read(orderId) {
-      return orderSchema.parse((await orders.getOrder({ id: orderId })).result);
+      try {
+        return orderSchema.parse(
+          (await orders.getOrder({ id: orderId })).result,
+        );
+      } catch (error) {
+        // Only a definitive provider 404 means absent. Timeouts, credential
+        // failures and 5xx responses must never unlock a payment attempt.
+        if (error instanceof ApiError && error.statusCode === 404) return null;
+        throw error;
+      }
     },
     async capture(orderId, requestId) {
       await orders.captureOrder({

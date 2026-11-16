@@ -56,3 +56,17 @@ export async function capturePayPalPayment(input: unknown, orderId: unknown) {
     return error;
   }
 }
+
+export async function cancelPayPalPayment(input: unknown, orderId: unknown) {
+  try {
+    const access = await validateRequest(input, "cancel", 30);
+    const id = z
+      .string()
+      .regex(/^[A-Z0-9]{1,36}$/)
+      .parse(orderId);
+    return await paymentService(access.domain).cancel(access, id);
+  } catch {
+    console.error(JSON.stringify({ event: "payment_cancel_failed" }));
+    return error;
+  }
+}

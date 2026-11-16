@@ -8,6 +8,7 @@ import {
 } from "@paypal/react-paypal-js";
 import {
   capturePayPalPayment,
+  cancelPayPalPayment,
   createPayPalPayment,
   getPaymentInfo,
 } from "@/lib/actions";
@@ -66,8 +67,17 @@ function Checkout({
           setBusy(false);
         }
       }}
-      onCancel={() => {
-        setBusy(false);
+      onCancel={async (data) => {
+        try {
+          if (typeof data.orderID === "string") {
+            const result = await cancelPayPalPayment(access, data.orderID);
+            if (result?.type === "status") update(result);
+          }
+        } catch {
+          // A transient cancellation failure is recoverable on the next attempt.
+        } finally {
+          setBusy(false);
+        }
       }}
       onError={() => {
         setBusy(false);

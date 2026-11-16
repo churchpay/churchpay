@@ -1,5 +1,6 @@
 // Euros are parsed once, then stored and compared as integer cents.
 function numberToCents(value: string): number | null {
+  if (/^[0-9]+[,.]-$/.test(value)) value = value.slice(0, -2);
   if (
     !/^(?:(?:[1-9][0-9]{0,2}(?:\.[0-9]{3})+|[0-9]+)(?:,[0-9]{1,2})?|[0-9]+\.[0-9]{1,2})$/.test(
       value,
@@ -28,7 +29,7 @@ export function parseEuroCents(input: string): number | null {
   const currencies = [...text.matchAll(/€|(?<!\p{L})(?:Euro|EUR)(?!\p{L})/giu)];
   if (currencies.length !== 1) return null;
   const before = text.slice(0, currencies[0].index).trimEnd();
-  const amount = /([0-9][0-9.,]*)$/.exec(before);
+  const amount = /([0-9][0-9.,]*(?:-)?)$/.exec(before);
   if (!amount) return null;
   const prefix = before.slice(0, amount.index);
   // A separated label hyphen is valid; a sign directly attached to the price,

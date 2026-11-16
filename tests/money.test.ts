@@ -5,6 +5,10 @@ import { formatPayPalAmount, parseEuroCents, sumEuroCents } from "../lib/money";
 test("parse exact euro amounts, German thousands separators and labelled choices", () => {
   for (const [value, expected] of [
     ["69", 6900],
+    ["69,- €", 6900],
+    ["69.- €", 6900],
+    ["Erwachsene (69,- EUR)", 6900],
+    ["69.-", 6900],
     ["69 €", 6900],
     ["69,50 €", 6950],
     ["69.50", 6950],
@@ -27,6 +31,9 @@ test("parse exact euro amounts, German thousands separators and labelled choices
 test("reject malformed, negative, non-finite and sub-cent amounts", () => {
   for (const value of [
     "-10 €",
+    "-69,- €",
+    "69,5- €",
+    "69,-- €",
     "−10 €",
     "10xyz",
     "Infinity",

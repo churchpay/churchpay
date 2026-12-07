@@ -7,6 +7,15 @@ updates:
     groups:
       patch-and-minor:
         update-types: [patch, minor]
+    ignore:
+      # Node.js types must match the runtime (Node 24, see engines in package.json).
+      # Remove when the runtime moves to a newer Node.js major.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      # typescript-eslint does not support TypeScript 7 yet (see README).
+      # Remove once typescript-eslint accepts TypeScript 7 as a peer dependency.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

@@ -92,6 +92,42 @@ test("ambiguous legacy aliases never share credentials between tenants", () => {
     process.env = original;
   }
 });
+test("ChurchTools URL defaults to church.tools and may be set to a verein.tools instance", () => {
+  const original = { ...process.env };
+  try {
+    process.env.CHURCHPAY_DOMAINS = "demo-1,wne";
+    configureTenant("DEMO_1");
+    configureTenant("WNE");
+    assert.equal(
+      getTenant("demo-1").churchToolsUrl,
+      "https://demo-1.church.tools",
+    );
+    process.env.CT_URL_WNE = "https://wne.verein.tools";
+    assert.equal(getTenant("wne").churchToolsUrl, "https://wne.verein.tools");
+    process.env.CT_URL_WNE = " https://other-name.church.tools ";
+    assert.equal(
+      getTenant("wne").churchToolsUrl,
+      "https://other-name.church.tools",
+    );
+    for (const url of [
+      "",
+      "http://wne.verein.tools",
+      "https://wne.verein.tools/",
+      "https://wne.verein.tools/api",
+      "https://wne.verein.tools.attacker.example",
+      "https://attacker.example/wne.verein.tools",
+      "https://wne.verein.tools@attacker.example",
+      "https://a.b.verein.tools",
+      "https://WNE.verein.tools",
+      "https://wne.example.org",
+    ]) {
+      process.env.CT_URL_WNE = url;
+      assert.throws(() => getTenant("wne"), /Invalid configuration/, url);
+    }
+  } finally {
+    process.env = original;
+  }
+});
 test("reject URL, domain and path injection and non-canonical IDs", () => {
   for (const value of [
     "demo.example/org",

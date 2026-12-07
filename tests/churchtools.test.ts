@@ -85,6 +85,33 @@ test("active, requested and waiting members may pay with a server-side participa
     quoteFromResponse({ ...reference, personId: "21" }, response, fields),
   );
 });
+test("person fields in the memberfields response are ignored instead of rejecting the group", () => {
+  // Shape returned by ChurchTools for person fields: no field.name, only dbField.
+  const personField = {
+    type: "person",
+    field: {
+      id: 101,
+      groupId: 10,
+      dbField: { id: 7, name: "E-Mail", fieldType: { internCode: "text" } },
+      sortKey: 1,
+      requiredInRegistrationForm: true,
+    },
+  };
+  assert.equal(
+    quoteFromResponse(reference, response, [
+      personField,
+      ...fields,
+      personField,
+    ]).amountCents,
+    6900,
+  );
+  assert.throws(() =>
+    quoteFromResponse(reference, response, [
+      ...fields,
+      { type: "group", field: { id: 3 } },
+    ]),
+  );
+});
 test("missing and ambiguous payment fields fail before charging", () => {
   assert.throws(
     () => quoteFromResponse(reference, response, [field(1, "Betrag")]),

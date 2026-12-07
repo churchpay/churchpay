@@ -27,6 +27,12 @@ export function parseEuroCents(input: string): number | null {
   // Count currency markers before extracting anything: never choose one price
   // from an ambiguous label. Other numbers (e.g. ages) are not payment amounts.
   const currencies = [...text.matchAll(/€|(?<!\p{L})(?:Euro|EUR)(?!\p{L})/giu)];
+  if (!currencies.length) {
+    // Existing option labels such as "160(EZ)": a plain price followed by a
+    // single note in parentheses that contains no further number.
+    const annotated = /^([0-9][0-9.,]*(?:-)?)\s*\([^()0-9]+\)$/u.exec(text);
+    return annotated ? numberToCents(annotated[1]) : null;
+  }
   if (currencies.length !== 1) return null;
   const before = text.slice(0, currencies[0].index).trimEnd();
   const amount = /([0-9][0-9.,]*(?:-)?)$/.exec(before);

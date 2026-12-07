@@ -32,6 +32,18 @@ export const groupMemberFieldSchema = z.object({
 });
 export type MemberField = z.infer<typeof memberFieldSchema>;
 export type GroupMemberField = z.infer<typeof groupMemberFieldSchema>;
+// ChurchTools also lists person fields (e.g. email, address) in
+// /groups/{id}/memberfields. They describe a person attribute via field.dbField
+// and have no name of their own. ChurchPay only uses group fields, so person
+// entries are accepted and dropped instead of rejecting the whole response.
+const personMemberFieldSchema = z.object({ type: z.literal("person") });
+export const groupMemberFieldListSchema = z
+  .array(z.union([groupMemberFieldSchema, personMemberFieldSchema]))
+  .transform((entries) =>
+    entries.filter(
+      (entry): entry is GroupMemberField => entry.type === "group",
+    ),
+  );
 export type Quote = {
   groupName: string;
   personName: string;

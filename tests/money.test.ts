@@ -25,6 +25,10 @@ test("parse exact euro amounts, German thousands separators and labelled choices
     ["Familienpreis69 EUR", 6900],
     ["Kind (6-12): 35,50 eur inkl. Essen", 3550],
     ["Ticket 2026 (1.234,56 €)", 123456],
+    ["160(EZ)", 16000],
+    ["95(DZ)", 9500],
+    ["82 (DBZ)", 8200],
+    ["69,50 (Frühbucher)", 6950],
   ] as const)
     assert.equal(parseEuroCents(value), expected, value);
 });
@@ -51,6 +55,10 @@ test("reject malformed, negative, non-finite and sub-cent amounts", () => {
     "- 10 €",
     "− 10 EUR",
     "Preis -10 €",
+    "160(2 Personen)",
+    "160 (EZ) (DZ)",
+    "EZ (160)",
+    "-160(EZ)",
     "1e3 EUR",
     "10 Eurocent",
     "",

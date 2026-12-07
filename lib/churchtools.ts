@@ -1,11 +1,10 @@
 import { wrapper } from "axios-cookiejar-support";
 import { CookieJar } from "tough-cookie";
 import { ChurchToolsClient } from "@churchtools/churchtools-client";
-import { z } from "zod";
 import { getTenant, referenceSchema, type PaymentReference } from "./config";
 import { sumEuroCents } from "./money";
 import {
-  groupMemberFieldSchema,
+  groupMemberFieldListSchema,
   memberSchema,
   type GroupMemberField,
   type MemberField,
@@ -96,7 +95,7 @@ export function quoteFromResponse(
 ): Quote {
   referenceSchema.parse(reference);
   const member = memberSchema.parse(rawMember);
-  const fields = z.array(groupMemberFieldSchema).parse(rawFields);
+  const fields = groupMemberFieldListSchema.parse(rawFields);
   if (
     member.personId !== Number(reference.personId) ||
     !["active", "requested", "waiting"].includes(member.groupMemberStatus)
@@ -140,9 +139,9 @@ export async function setPaid(
 ) {
   referenceSchema.parse(reference);
   const client = getChurchToolsClient(reference.domain);
-  const fields = z
-    .array(groupMemberFieldSchema)
-    .parse(await client.get(`/groups/${reference.groupId}/memberfields`));
+  const fields = groupMemberFieldListSchema.parse(
+    await client.get(`/groups/${reference.groupId}/memberfields`),
+  );
   const field = selectPaidField(fields);
   if (field.id !== fieldId || field.fieldTypeCode !== "checkbox")
     throw new Error("Paid field configuration changed");

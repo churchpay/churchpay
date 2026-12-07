@@ -14,6 +14,15 @@ export const referenceSchema = z.object({
   personId: idSchema,
 });
 export type PaymentReference = z.infer<typeof referenceSchema>;
+// ChurchTools instances are hosted on church.tools or verein.tools. Only these
+// hosts are accepted, so a misconfiguration can never send a tenant's token to
+// another server.
+export const churchToolsUrlSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:church|verein)\.tools$/,
+  );
 
 export function configuredDomains() {
   const domains: string[] = [];
@@ -66,7 +75,10 @@ function readTenant(domain: string, domains: string[]) {
   const required = z.string().trim().min(1);
   return {
     domain,
-    churchToolsUrl: `https://${domain}.church.tools`,
+    // CT_URL_<TENANT> is optional, e.g. for instances on verein.tools.
+    churchToolsUrl: churchToolsUrlSchema.parse(
+      value("CT_URL") ?? `https://${domain}.church.tools`,
+    ),
     churchToolsToken: required.parse(value("CT_TOKEN")),
     clientId: required.parse(value("PAYPAL_CLIENT_ID")),
     clientSecret: required.parse(value("PAYPAL_CLIENT_SECRET")),
